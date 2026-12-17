@@ -3305,9 +3305,6 @@ _SQRT_EPS = math.sqrt(2.2e-16)
 # search: 80 iterations reproduce its lambdas to 3.3e-8 on 2000x200 columns,
 # while a search over the widest bracket below converges in about 50.
 _MAX_SEARCH_ITERATIONS = 80
-# `np.spacing(1.0)`, the threshold the numpy path uses to switch between the
-# closed forms of the Yeo-Johnson transform near lambda 0 and lambda 2.
-_EPS_FLOAT64 = float(np.finfo(np.float64).eps)
 
 
 def _power_constant_like(values, value):
@@ -3421,47 +3418,52 @@ def _power_yeo_johnson_inverse_transform(Y, lambdas, xp):
     """Invert the Yeo-Johnson transform, `Y` being already standardized.
 
     The piecewise branches and the thresholds on lambda are those of
-    `PowerTransformer._yeo_johnson_inverse_transform`.
+    `_power_yeo_johnson_transform`. Each branch goes through `log1p`/`expm1`,
+    which keeps the result when the fitted lambda is close to zero: the direct
+    power form raises its base to a huge exponent and loses every digit in
+    float32.
     """
+    eps = float(xp.finfo(Y.dtype).eps)
     lambdas = xp.astype(lambdas, Y.dtype)
     non_negative = Y >= 0
     zeros = xp.zeros_like(Y)
     positive_part = xp.where(non_negative, Y, zeros)
     negative_part = xp.where(non_negative, zeros, Y)
 
-    zero_lambda = xp.abs(lambdas) < _EPS_FLOAT64
+    zero_lambda = xp.abs(lambdas) < eps
     safe_lambda = xp.where(zero_lambda, xp.ones_like(lambdas), lambdas)
     positive = xp.where(
         zero_lambda[None, :],
-        xp.exp(positive_part) - 1.0,
-        xp.pow(positive_part * safe_lambda[None, :] + 1.0, 1.0 / safe_lambda[None, :])
-        - 1.0,
+        xp.expm1(positive_part),
+        xp.expm1(xp.log1p(safe_lambda[None, :] * positive_part) / safe_lambda[None, :]),
     )
 
-    # `two_lambda` here marks the branches that keep the closed power form.
-    two_lambda = xp.abs(lambdas - 2.0) > _EPS_FLOAT64
-    safe_complement = xp.where(two_lambda, 2.0 - lambdas, xp.ones_like(lambdas))
+    two_lambda = xp.abs(lambdas - 2.0) < eps
+    safe_complement = xp.where(two_lambda, xp.ones_like(lambdas), 2.0 - lambdas)
     negative = xp.where(
         two_lambda[None, :],
-        1.0
-        - xp.pow(
-            -safe_complement[None, :] * negative_part + 1.0,
-            1.0 / safe_complement[None, :],
+        -xp.expm1(-negative_part),
+        -xp.expm1(
+            xp.log1p(-safe_complement[None, :] * negative_part)
+            / safe_complement[None, :]
         ),
-        1.0 - xp.exp(-negative_part),
     )
     return xp.where(non_negative, positive, negative)
 
 
 def _power_box_cox_inverse_transform(Y, lambdas, xp):
-    """Invert the Box-Cox transform, `Y` being already standardized."""
+    """Invert the Box-Cox transform, `Y` being already standardized.
+
+    The closed form is evaluated as `exp(log1p(lambda * y) / lambda)`, which
+    stays accurate when the fitted lambda is close to zero in float32.
+    """
     lambdas = xp.astype(lambdas, Y.dtype)
     zero_lambda = lambdas == 0.0
     safe_lambda = xp.where(zero_lambda, xp.ones_like(lambdas), lambdas)
     return xp.where(
         zero_lambda[None, :],
         xp.exp(Y),
-        xp.pow(safe_lambda[None, :] * Y + 1.0, 1.0 / safe_lambda[None, :]),
+        xp.exp(xp.log1p(safe_lambda[None, :] * Y) / safe_lambda[None, :]),
     )
 
 
@@ -3822,14 +3824,15 @@ class PowerTransformer(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
     are available, and so is ``inverse_transform``. The fitted ``lambdas_``
     lives in the namespace of the data passed to ``fit``. The maximum
     likelihood estimate of lambda is computed by a batched search over the
-    features, which costs about five times scipy's search on the numpy path at
-    2000 samples and 200 features; the price is paid once, in ``fit``. A
+    features, which runs once, in ``fit``; at 2000 samples and 200 features it
+    takes about as long as scipy's per-feature search on the numpy path. A
     feature that holds no finite value raises ``ValueError``.
 
-    A feature that varies by less than the variance bound and sits far from zero
-    receives its maximum likelihood estimate as any other feature does. Its
-    likelihood is flat in lambda, so the estimate can be a large negative value
-    that flattens the feature toward a constant.
+    A feature that is constant to within float64 rounding error — in practice a
+    column far from zero whose spread is a tiny fraction of its distance from
+    zero — receives its maximum likelihood estimate as any other feature does.
+    Its likelihood is flat in lambda, so the estimate can be a large negative
+    value that flattens the feature toward a constant.
 
     References
     ----------
@@ -3914,16 +3917,19 @@ class PowerTransformer(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
 
     def _fit(self, X, y=None, force_transform=False):
         X = self._check_input(X, in_fit=True, check_positive=True)
+        xp, _, device = get_namespace_and_device(X)
 
         if not self.copy and not force_transform:  # if call from fit()
-            X = X.copy()  # force copy so that fit does not change X inplace
+            # Copy so that fit leaves the caller's array untouched. numpy
+            # exposes `copy`; the array API spells the same request as `astype`.
+            if _is_numpy_namespace(xp):
+                X = X.copy()
+            else:
+                X = xp.astype(X, X.dtype, copy=True)
 
-        xp, _, device = get_namespace_and_device(X)
         if not _is_numpy_namespace(xp):
-            # On a non-numpy namespace every stage produces a new array rather
-            # than writing column by column into the input, which a strict
-            # array does not allow. The lambdas come from the batched port of
-            # scipy's likelihood search.
+            # Each stage below computes a new array from its input. The lambdas
+            # come from the batched port of scipy's likelihood search.
             self.lambdas_ = _power_estimate_lambdas(X, self.method, xp, device)
             if self.standardize or force_transform:
                 transform_function = {

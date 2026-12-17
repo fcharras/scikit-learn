@@ -3102,9 +3102,11 @@ def test_power_transformer_array_api_all_nan_column(
 ):
     """Check that a column of missing values is reported under dispatch.
 
-    The numpy path reports an all-NaN column through scipy, which raises its own
-    error text for yeo-johnson; the existing
-    `test_power_transformer_box_cox_raise_all_nans_col` covers it.
+    The numpy path raises from scipy on the box-cox method, which
+    `test_power_transformer_box_cox_raise_all_nans_col` covers; on yeo-johnson
+    it fails in the scipy likelihood with `ValueError: not enough values to
+    unpack (expected 2, got 0)`. The dispatch path reports both methods with
+    "Column must not be all nan.".
     """
     if array_namespace == "numpy":
         pytest.skip("The numpy path is covered by the non-dispatch tests.")
@@ -3153,12 +3155,12 @@ def test_power_transformer_array_api_constant_feature_far_from_zero(
 ):
     """Check a column constant to within a unit, far from zero.
 
-    Such a column passes the variance bound, so it receives whatever lambda the
-    likelihood gives it. Its likelihood is nearly flat in lambda, so the two
-    paths can settle on distant lambdas that map the column to the same
-    constant; the transformed values are what the two paths must agree on, and
-    the transform leaves the column constant, which is the documented outcome of
-    keeping the classic near-constant formula.
+    Such a column is constant to within float64 rounding error of its mean, so
+    it receives whatever lambda the likelihood gives it. Its likelihood is
+    nearly flat in lambda, so the two paths can settle on distant lambdas that
+    map the column to the same constant; the transformed values are what the two
+    paths must agree on, and the transform leaves the column constant, which is
+    the documented outcome of keeping the classic near-constant formula.
     """
     X = np.array([[1.0, 1e8], [2.0, 1e8], [3.0, 1e8 + 1.0]])
 
@@ -3202,6 +3204,104 @@ def test_power_transformer_array_api_inverse_transform_warning(
             x_inverse = transformer.inverse_transform(psi)
 
     assert np.isnan(np.asarray(move_to(x_inverse, xp=np, device="cpu"))).all()
+
+
+@pytest.mark.parametrize("method", ["yeo-johnson", "box-cox"])
+@pytest.mark.parametrize(
+    "array_namespace, device_name, dtype_name",
+    yield_namespace_device_dtype_combinations(),
+)
+def test_power_transformer_array_api_copy_false(
+    method, array_namespace, device_name, dtype_name
+):
+    """Check that ``copy=False`` leaves the caller's array untouched in `fit`."""
+    X = rng.lognormal(mean=0.0, sigma=1.0, size=(20, 3)).astype(dtype_name)
+    xp, device = _array_api_for_tests(array_namespace, device_name, dtype_name)
+    X_xp = xp.asarray(X, device=device)
+
+    with config_context(array_api_dispatch=True):
+        PowerTransformer(method=method, copy=False).fit(X_xp)
+
+    assert_array_equal(np.asarray(move_to(X_xp, xp=np, device="cpu")), X)
+
+
+@pytest.mark.parametrize(
+    "method, lambdas",
+    [
+        ("box-cox", [1e-8, 1e-7, 1e-5]),
+        ("yeo-johnson", [1e-8, 1e-7, 1e-5, 2.0 - 1e-8, 2.0 - 1e-5]),
+    ],
+)
+@pytest.mark.parametrize(
+    "array_namespace, device_name, dtype_name",
+    yield_namespace_device_dtype_combinations(),
+)
+def test_power_transformer_array_api_inverse_near_threshold_lambda(
+    method, lambdas, array_namespace, device_name, dtype_name
+):
+    """Check the float32 round trip for lambdas on the inclusive thresholds.
+
+    The inverse form ``(lambda * y + 1) ** (1 / lambda)`` raises its base to a
+    huge exponent as lambda approaches 0 or 2, which loses every digit in
+    float32. The inverse must be accurate there, as scipy's is on the numpy
+    path.
+    """
+    if dtype_name != "float32":
+        pytest.skip("The loss of precision this test guards against is float32 only.")
+    X = rng.lognormal(mean=0.0, sigma=0.5, size=(50, 1))
+    if method == "yeo-johnson":
+        # Both signs, so that the negative branches of the inverse run too.
+        X = X - X.mean(axis=0)
+    X = X.astype(dtype_name)
+    xp, device = _array_api_for_tests(array_namespace, device_name, dtype_name)
+    X_xp = xp.asarray(X, device=device)
+
+    with config_context(array_api_dispatch=True):
+        transformer = PowerTransformer(method=method).fit(X_xp)
+        for lmda in lambdas:
+            # The placeholder goes through the fitted attribute, so the values a
+            # reader sees come from the public transform and inverse transform.
+            transformer.lambdas_ = xp.asarray([lmda], device=device)
+            round_trip = transformer.inverse_transform(transformer.transform(X_xp))
+
+    assert_allclose(
+        np.asarray(move_to(round_trip, xp=np, device="cpu")),
+        X,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+
+@pytest.mark.parametrize(
+    "array_namespace, device_name, dtype_name",
+    yield_namespace_device_dtype_combinations(),
+)
+def test_power_transformer_array_api_inverse_fitted_lambda_zero(
+    array_namespace, device_name, dtype_name
+):
+    """Check the float32 round trip when the fitted box-cox lambda is zero.
+
+    On this data the estimate lands at zero up to its search tolerance, which is
+    the regime where the direct inverse form loses the whole result.
+    """
+    if dtype_name != "float32":
+        pytest.skip("The loss of precision this test guards against is float32 only.")
+    X = np.exp(np.linspace(0.0, 2.0, 10)).reshape(-1, 1).astype(dtype_name)
+    xp, device = _array_api_for_tests(array_namespace, device_name, dtype_name)
+    X_xp = xp.asarray(X, device=device)
+
+    with config_context(array_api_dispatch=True):
+        transformer = PowerTransformer(method="box-cox").fit(X_xp)
+        round_trip = transformer.inverse_transform(transformer.transform(X_xp))
+
+    lambdas = np.asarray(move_to(transformer.lambdas_, xp=np, device="cpu"))
+    assert abs(lambdas[0]) < 1e-6
+    assert_allclose(
+        np.asarray(move_to(round_trip, xp=np, device="cpu")),
+        X,
+        rtol=1e-5,
+        atol=1e-5,
+    )
 
 
 def test_yeojohnson_for_different_scipy_version():
