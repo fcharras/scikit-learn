@@ -182,6 +182,7 @@ Estimators
 - :class:`preprocessing.MinMaxScaler`
 - :class:`preprocessing.Normalizer`
 - :class:`preprocessing.PolynomialFeatures`
+- :class:`preprocessing.PowerTransformer` (see :ref:`device_support_for_float64`)
 - :class:`preprocessing.StandardScaler` (see :ref:`device_support_for_float64`)
 - :class:`mixture.GaussianMixture` (with `init_params="random"` or
   `init_params="random_from_data"` and `warm_start=False`)
@@ -269,6 +270,7 @@ Tools
 -----
 
 - :func:`preprocessing.label_binarize` (with `sparse_output=False`)
+- :func:`preprocessing.power_transform`
 - :func:`model_selection.cross_val_predict`
 - :func:`model_selection.train_test_split`
 - :func:`utils.check_consistent_length`

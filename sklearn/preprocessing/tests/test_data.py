@@ -40,6 +40,7 @@ from sklearn.preprocessing._data import BOUNDS_THRESHOLD, _handle_zeros_in_scale
 from sklearn.svm import SVR
 from sklearn.utils import gen_batches, shuffle
 from sklearn.utils._array_api import (
+    NamespaceAndDevice,
     move_to,
     yield_namespace_device_dtype_combinations,
 )
@@ -57,6 +58,7 @@ from sklearn.utils._testing import (
 )
 from sklearn.utils.estimator_checks import (
     _get_check_estimator_ids,
+    check_array_api_input,
     check_array_api_input_and_values,
 )
 from sklearn.utils.fixes import (
@@ -2933,6 +2935,273 @@ def test_power_transformer_no_warnings():
 
     # Subset of data: Should not trigger overflow in power calculation.
     _test_no_warnings(x[:5].reshape(-1, 1))
+
+
+def _fit_numpy_and_array_api(estimator, X, array_namespace, device_name, dtype_name):
+    """Fit `estimator` on numpy and on an array API namespace, same data."""
+    xp, device = _array_api_for_tests(array_namespace, device_name, dtype_name)
+    X_numpy = X.astype(dtype_name, copy=False)
+    with config_context(array_api_dispatch=False):
+        fitted_numpy = clone(estimator).fit(X_numpy)
+    X_xp = xp.asarray(X_numpy, device=device)
+    with config_context(array_api_dispatch=True):
+        fitted_array_api = clone(estimator).fit(X_xp)
+    return fitted_numpy, fitted_array_api, X_numpy, X_xp, xp
+
+
+def _power_transformer_tolerance(dtype_name):
+    """Tolerance on the standardized output, in float64 and in float32."""
+    return 1e-6 if dtype_name == "float64" else 1e-5
+
+
+@pytest.mark.parametrize(
+    "array_namespace, device_name, dtype_name",
+    yield_namespace_device_dtype_combinations(),
+)
+@pytest.mark.parametrize("check", [check_array_api_input], ids=_get_check_estimator_ids)
+def test_power_transformer_array_api_compliance(
+    check, array_namespace, device_name, dtype_name
+):
+    """Check the array API contract of `PowerTransformer`.
+
+    The compliance check fits on a classification dataset that holds negative
+    values, which restricts it to the default `method="yeo-johnson"`. The check
+    covers the namespace, dtype and shape of the fitted attributes and of the
+    outputs; their values are compared to the numpy path by the parity test,
+    whose tolerance is that of the estimated lambda.
+    """
+    estimator = PowerTransformer()
+    check(
+        "PowerTransformer",
+        estimator,
+        NamespaceAndDevice(array_namespace, device_name),
+        dtype_name=dtype_name,
+    )
+
+
+@pytest.mark.parametrize("standardize", [True, False])
+@pytest.mark.parametrize("method", ["yeo-johnson", "box-cox"])
+@pytest.mark.parametrize(
+    "array_namespace, device_name, dtype_name",
+    yield_namespace_device_dtype_combinations(),
+)
+def test_power_transformer_array_api_parity(
+    method, standardize, array_namespace, device_name, dtype_name
+):
+    """Check that the dispatch path reproduces the numpy path."""
+    X = rng.lognormal(mean=0.0, sigma=1.0, size=(100, 4))
+    if method == "yeo-johnson":
+        # Both signs, so that the negative branches of the transform run.
+        X = X - np.mean(X, axis=0)
+
+    estimator = PowerTransformer(method=method, standardize=standardize)
+    fitted_numpy, fitted_array_api, X_numpy, X_xp, xp = _fit_numpy_and_array_api(
+        estimator, X, array_namespace, device_name, dtype_name
+    )
+    tolerance = _power_transformer_tolerance(dtype_name)
+
+    lambdas = np.asarray(move_to(fitted_array_api.lambdas_, xp=np, device="cpu"))
+    # The search converges to the numpy value within the width of its bracket
+    # stopping rule; the tolerance is stated on the standardized output below.
+    assert_allclose(lambdas, fitted_numpy.lambdas_, rtol=0.1, atol=1e-2)
+
+    with config_context(array_api_dispatch=True):
+        transformed = fitted_array_api.transform(X_xp)
+        inverse = fitted_array_api.inverse_transform(transformed)
+    assert transformed.dtype == X_xp.dtype
+    assert inverse.dtype == X_xp.dtype
+    assert_allclose(
+        np.asarray(move_to(transformed, xp=np, device="cpu")),
+        fitted_numpy.transform(X_numpy),
+        atol=tolerance,
+    )
+    assert_allclose(
+        np.asarray(move_to(inverse, xp=np, device="cpu")),
+        fitted_numpy.inverse_transform(fitted_numpy.transform(X_numpy)),
+        atol=tolerance,
+    )
+
+
+@pytest.mark.parametrize("method", ["yeo-johnson", "box-cox"])
+@pytest.mark.parametrize(
+    "array_namespace, device_name, dtype_name",
+    yield_namespace_device_dtype_combinations(),
+)
+def test_power_transformer_array_api_missing_values(
+    method, array_namespace, device_name, dtype_name
+):
+    """Check that missing values leave the estimate and reach the output."""
+    X = rng.lognormal(mean=0.0, sigma=1.0, size=(60, 3))
+    X[::4, 1] = np.nan
+
+    fitted_numpy, fitted_array_api, X_numpy, X_xp, xp = _fit_numpy_and_array_api(
+        PowerTransformer(method=method), X, array_namespace, device_name, dtype_name
+    )
+    tolerance = _power_transformer_tolerance(dtype_name)
+    lambdas = np.asarray(move_to(fitted_array_api.lambdas_, xp=np, device="cpu"))
+    # The estimate drops the missing entries, so it agrees with the numpy path
+    # to within the width of the search's stopping rule.
+    assert_allclose(lambdas, fitted_numpy.lambdas_, rtol=0.1, atol=1e-2)
+
+    with config_context(array_api_dispatch=True):
+        transformed = fitted_array_api.transform(X_xp)
+    transformed = np.asarray(move_to(transformed, xp=np, device="cpu"))
+    assert_array_equal(np.isnan(transformed), np.isnan(X_numpy))
+
+
+@pytest.mark.parametrize("method", ["yeo-johnson", "box-cox"])
+@pytest.mark.parametrize(
+    "array_namespace, device_name, dtype_name",
+    yield_namespace_device_dtype_combinations(),
+)
+def test_power_transformer_array_api_extreme_value_and_duplicate_column(
+    method, array_namespace, device_name, dtype_name
+):
+    """Check a duplicated feature and a value beyond the fitted range.
+
+    The transform clamps nothing: a value far above the fitted data passes
+    through the fitted lambda, and both paths agree on it.
+    """
+    X = rng.lognormal(mean=0.0, sigma=1.0, size=(100, 3))
+    if method == "yeo-johnson":
+        X = X - np.mean(X, axis=0)
+    X = np.hstack([X, X[:, 1:2]])  # a feature duplicated from another one
+
+    estimator = PowerTransformer(method=method)
+    fitted_numpy, fitted_array_api, X_numpy, X_xp, xp = _fit_numpy_and_array_api(
+        estimator, X, array_namespace, device_name, dtype_name
+    )
+    tolerance = _power_transformer_tolerance(dtype_name)
+
+    X_new = X.copy()
+    X_new[0, 0] = 1e4
+    X_new[0, 1] = -1e4 if method == "yeo-johnson" else 1e-4
+    X_new_xp = xp.astype(X_xp, X_xp.dtype)  # a copy on the fitted array's device
+    X_new_xp[0, 0] = 1e4
+    X_new_xp[0, 1] = -1e4 if method == "yeo-johnson" else 1e-4
+
+    with config_context(array_api_dispatch=True):
+        transformed = fitted_array_api.transform(X_new_xp)
+    assert transformed.dtype == X_xp.dtype
+    # The extreme entries scale with the output, so their agreement is relative.
+    assert_allclose(
+        np.asarray(move_to(transformed, xp=np, device="cpu")),
+        fitted_numpy.transform(X_new),
+        rtol=tolerance,
+        atol=tolerance,
+    )
+
+
+@pytest.mark.parametrize("method", ["yeo-johnson", "box-cox"])
+@pytest.mark.parametrize(
+    "array_namespace, device_name, dtype_name",
+    yield_namespace_device_dtype_combinations(),
+)
+def test_power_transformer_array_api_all_nan_column(
+    method, array_namespace, device_name, dtype_name
+):
+    """Check that a column of missing values is reported under dispatch.
+
+    The numpy path reports an all-NaN column through scipy, which raises its own
+    error text for yeo-johnson; the existing
+    `test_power_transformer_box_cox_raise_all_nans_col` covers it.
+    """
+    if array_namespace == "numpy":
+        pytest.skip("The numpy path is covered by the non-dispatch tests.")
+    X = rng.random_sample((5, 3))
+    X[:, 1] = np.nan
+    xp, device = _array_api_for_tests(array_namespace, device_name, dtype_name)
+
+    with config_context(array_api_dispatch=True):
+        with pytest.raises(ValueError, match="Column must not be all nan."):
+            PowerTransformer(method=method).fit(xp.asarray(X, device=device))
+
+
+@pytest.mark.parametrize(
+    "array_namespace, device_name, dtype_name",
+    yield_namespace_device_dtype_combinations(),
+)
+def test_power_transformer_array_api_constant_feature(
+    array_namespace, device_name, dtype_name
+):
+    """Check that a constant column keeps the identity transform."""
+    X = np.array([[-2.0, 0.0, 2.0], [-2.0, 0.0, 2.0], [-2.0, 0.0, 2.0]])
+
+    fitted_numpy, fitted_array_api, X_numpy, X_xp, xp = _fit_numpy_and_array_api(
+        PowerTransformer(), X, array_namespace, device_name, dtype_name
+    )
+    tolerance = _power_transformer_tolerance(dtype_name)
+    lambdas = np.asarray(move_to(fitted_array_api.lambdas_, xp=np, device="cpu"))
+    assert_allclose(lambdas, fitted_numpy.lambdas_, atol=tolerance)
+    assert_allclose(lambdas, 1.0)
+
+    with config_context(array_api_dispatch=True):
+        transformed = fitted_array_api.transform(X_xp)
+    assert_allclose(
+        np.asarray(move_to(transformed, xp=np, device="cpu")),
+        fitted_numpy.transform(X_numpy),
+        atol=tolerance,
+    )
+
+
+@pytest.mark.parametrize(
+    "array_namespace, device_name, dtype_name",
+    yield_namespace_device_dtype_combinations(),
+)
+def test_power_transformer_array_api_constant_feature_far_from_zero(
+    array_namespace, device_name, dtype_name
+):
+    """Check a column constant to within a unit, far from zero.
+
+    Such a column passes the variance bound, so it receives whatever lambda the
+    likelihood gives it. Its likelihood is nearly flat in lambda, so the two
+    paths can settle on distant lambdas that map the column to the same
+    constant; the transformed values are what the two paths must agree on, and
+    the transform leaves the column constant, which is the documented outcome of
+    keeping the classic near-constant formula.
+    """
+    X = np.array([[1.0, 1e8], [2.0, 1e8], [3.0, 1e8 + 1.0]])
+
+    fitted_numpy, fitted_array_api, X_numpy, X_xp, xp = _fit_numpy_and_array_api(
+        PowerTransformer(standardize=False),
+        X,
+        array_namespace,
+        device_name,
+        dtype_name,
+    )
+    tolerance = _power_transformer_tolerance(dtype_name)
+
+    with config_context(array_api_dispatch=True):
+        transformed = fitted_array_api.transform(X_xp)
+    transformed = np.asarray(move_to(transformed, xp=np, device="cpu"))
+    reference = fitted_numpy.transform(X_numpy)
+
+    # The well-conditioned column matches the numpy path.
+    assert_allclose(transformed[:, 0], reference[:, 0], atol=tolerance)
+    # The nearly constant column is transformed to a constant, on both paths.
+    assert_allclose(transformed[:, 1], transformed[0, 1], atol=tolerance)
+    assert_allclose(reference[:, 1], reference[0, 1], atol=tolerance)
+
+
+@pytest.mark.parametrize(
+    "array_namespace, device_name, dtype_name",
+    yield_namespace_device_dtype_combinations(),
+)
+def test_power_transformer_array_api_inverse_transform_warning(
+    array_namespace, device_name, dtype_name
+):
+    """Check the report of NaN values introduced by the inverse transform."""
+    x = np.array([1.0, 1.0, 1e10]).reshape(-1, 1).astype(dtype_name)
+    xp, device = _array_api_for_tests(array_namespace, device_name, dtype_name)
+
+    with config_context(array_api_dispatch=True):
+        transformer = PowerTransformer().fit(xp.asarray(x, device=device))
+        assert transformer.lambdas_[0] < 0
+        psi = xp.asarray([[10.0]], device=device)
+        with pytest.warns(UserWarning, match="Some values in column"):
+            x_inverse = transformer.inverse_transform(psi)
+
+    assert np.isnan(np.asarray(move_to(x_inverse, xp=np, device="cpu"))).all()
 
 
 def test_yeojohnson_for_different_scipy_version():
