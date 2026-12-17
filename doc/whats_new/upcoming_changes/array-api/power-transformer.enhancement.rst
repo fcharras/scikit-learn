@@ -4,8 +4,10 @@
   values and `inverse_transform` work under dispatch. The maximum likelihood
   estimate of lambda comes from a batched search over the features, run once in
   `fit`; at 2000 samples and 200 features it takes about as long as scipy's
-  per-feature search on the numpy path. A feature whose spread stays inside the
-  rounding-error bound of the two-pass variance keeps lambda 1 under
-  `yeo-johnson` and raises `ValueError` under `box-cox`; a nearly constant
-  feature that passes that bound keeps its maximum likelihood estimate, which
-  can map it to a near-constant.
+  per-feature search on the numpy path. A feature whose spread falls inside the
+  error bound of the two-pass variance keeps lambda 1 under `yeo-johnson`;
+  under `box-cox`, a feature whose values are all equal raises `ValueError`,
+  while a feature that differs between rows is fitted by the search like any
+  other. A nearly constant feature that passes the bound keeps its maximum
+  likelihood estimate, which on that flat likelihood can be a large value that
+  maps the feature to a near-constant.
