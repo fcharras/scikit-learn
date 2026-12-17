@@ -3828,11 +3828,16 @@ class PowerTransformer(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
     takes about as long as scipy's per-feature search on the numpy path. A
     feature that holds no finite value raises ``ValueError``.
 
-    A feature that is constant to within float64 rounding error — in practice a
-    column far from zero whose spread is a tiny fraction of its distance from
-    zero — receives its maximum likelihood estimate as any other feature does.
-    Its likelihood is flat in lambda, so the estimate can be a large negative
-    value that flattens the feature toward a constant.
+    A feature whose spread stays inside the error bound of the two-pass variance
+    computation is treated as constant: ``yeo-johnson`` fits lambda 1, the
+    identity transform, to that feature, and ``box-cox`` raises ``ValueError``
+    with the message "Data must not be constant.". The bound is
+    ``n_samples * eps * var + (n_samples * eps * |mean|) ** 2``; its second term
+    grows with the square of the mean, so a column far from zero whose values
+    differ in their last few bits falls inside it. A feature whose spread is
+    small relative to its mean and still measurable keeps its maximum likelihood
+    estimate; its likelihood is flat in lambda, so that estimate can be a large
+    value of either sign which maps the feature to a near-constant.
 
     References
     ----------

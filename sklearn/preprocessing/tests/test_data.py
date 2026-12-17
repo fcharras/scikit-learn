@@ -3102,9 +3102,10 @@ def test_power_transformer_array_api_all_nan_column(
 ):
     """Check that a column of missing values is reported under dispatch.
 
-    The numpy path raises from scipy on the box-cox method, which
-    `test_power_transformer_box_cox_raise_all_nans_col` covers; on yeo-johnson
-    it fails in the scipy likelihood with `ValueError: not enough values to
+    On the numpy path, box-cox reports an all-NaN column from the guard at the
+    top of `_box_cox_optimize`, with "Column must not be all nan.", which
+    `test_power_transformer_box_cox_raise_all_nans_col` covers; yeo-johnson
+    fails inside the scipy likelihood with `ValueError: not enough values to
     unpack (expected 2, got 0)`. The dispatch path reports both methods with
     "Column must not be all nan.".
     """
@@ -3153,14 +3154,16 @@ def test_power_transformer_array_api_constant_feature(
 def test_power_transformer_array_api_constant_feature_far_from_zero(
     array_namespace, device_name, dtype_name
 ):
-    """Check a column constant to within a unit, far from zero.
+    """Check a column that varies by one unit at 1e8.
 
-    Such a column is constant to within float64 rounding error of its mean, so
-    it receives whatever lambda the likelihood gives it. Its likelihood is
-    nearly flat in lambda, so the two paths can settle on distant lambdas that
-    map the column to the same constant; the transformed values are what the two
-    paths must agree on, and the transform leaves the column constant, which is
-    the documented outcome of keeping the classic near-constant formula.
+    The second column holds `[1e8, 1e8, 1e8 + 1]`. Its spread sits far above
+    the rounding-error bound of the two-pass variance, so `_is_constant_feature`
+    reports the column as varying and the fitted lambda is the maximum
+    likelihood estimate. That likelihood is nearly flat in lambda, so the two
+    paths can settle on distant lambdas that map the column to the same
+    constant; the transformed values are what the two paths must agree on, and
+    each path leaves the column constant, the outcome of the classic
+    near-constant formula.
     """
     X = np.array([[1.0, 1e8], [2.0, 1e8], [3.0, 1e8 + 1.0]])
 
