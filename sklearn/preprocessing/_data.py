@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 
+import math
 import warnings
 from numbers import Integral, Real
 
@@ -21,11 +22,14 @@ from sklearn.preprocessing._encoders import OneHotEncoder
 from sklearn.utils import _array_api, check_array, metadata_routing, resample
 from sklearn.utils._array_api import (
     _find_matching_floating_dtype,
+    _is_numpy_namespace,
     _max_precision_float_dtype,
     _modify_in_place_if_numpy,
     array_device,
+    check_same_namespace,
     get_namespace,
     get_namespace_and_device,
+    move_to,
     size,
     supported_float_dtypes,
     xpx,
@@ -3283,6 +3287,470 @@ def quantile_transform(
     return X
 
 
+# Array API support for the power transforms
+# ---------------------------------------------------------------------------
+# The numpy path of `PowerTransformer` delegates lambda estimation and the
+# transformations to scipy. The scipy functions it relies on (`boxcox`,
+# `yeojohnson`, `boxcox_normmax`, `yeojohnson_normmax`, `inv_boxcox`) are
+# declared numpy-only, so the helpers below reimplement the part of scipy they
+# provide, for namespaces scipy refuses. They all take the whole
+# `(n_samples, n_features)` array at once with one lambda per column: no Python
+# loop over the features, and no write into the caller's array.
+
+# Tolerance of `scipy.optimize.brent`, which scipy's own likelihood search
+# uses, and the `sqrt(eps)` that drives the stopping rule of `fminbound`.
+_BRENT_XTOL = 1.48e-8
+_SQRT_EPS = math.sqrt(2.2e-16)
+# Iteration cap of the batched likelihood search. Measured against scipy's own
+# search: 80 iterations reproduce its lambdas to 3.3e-8 on 2000x200 columns,
+# while a search over the widest bracket below converges in about 50.
+_MAX_SEARCH_ITERATIONS = 80
+
+
+def _power_constant_like(values, value):
+    """Return an array shaped and typed like `values`, filled with `value`."""
+    return get_namespace(values)[0].zeros_like(values) + value
+
+
+def _power_log_of_positive(values, xp, threshold=0.0):
+    """Elementwise logarithm, mapping values not above `threshold` to -inf.
+
+    The logarithm of a vanishing quantity is a legitimate `-inf` likelihood
+    here, but evaluating it would raise a floating point warning on some
+    namespaces: the entries are replaced by one before taking the logarithm.
+    """
+    usable = values > threshold
+    safe = xp.where(usable, values, xp.ones_like(values))
+    return xp.where(usable, xp.log(safe), _power_constant_like(values, -float("inf")))
+
+
+def _power_masked_variance(values, mask, counts, xp):
+    """Population variance per column, over the entries `mask` leaves in."""
+    zeros = xp.zeros_like(values)
+    mean = xp.sum(xp.where(mask, zeros, values), axis=0) / counts
+    deviation = xp.where(mask, zeros, values - mean[None, :])
+    return xp.sum(deviation * deviation, axis=0) / counts
+
+
+def _power_log_sum_exp(values, xp):
+    """Logarithm of the column sums of `exp(values)`, shifting by the maximum."""
+    largest = xp.max(values, axis=0)
+    usable = xp.isfinite(largest)
+    shift = xp.where(usable, largest, xp.zeros_like(largest))
+    total = xp.sum(xp.exp(values - shift[None, :]), axis=0)
+    return xp.where(
+        usable, shift + xp.log(total), _power_constant_like(largest, -float("inf"))
+    )
+
+
+def _power_log_variance(log_values, mask, counts, xp):
+    """Logarithm of the per-column variance of `exp(log_values)`.
+
+    Written in the log domain, as scipy's `_log_var` is: at a large lambda the
+    variance of the transformed data overflows the dtype even though the data
+    itself does not, and the likelihood search visits such lambdas.
+    """
+    negative_infinity = _power_constant_like(log_values, -float("inf"))
+    logs = xp.where(mask, negative_infinity, log_values)
+    log_mean = _power_log_sum_exp(logs, xp) - xp.log(counts)
+    # log of |exp(logs) - exp(log_mean)|, the deviation the variance sums.
+    difference = logs - log_mean[None, :]
+    magnitude = xp.abs(xp.expm1(difference))
+    usable = ~mask & (magnitude > 0)
+    safe_magnitude = xp.where(usable, magnitude, xp.ones_like(magnitude))
+    log_deviation = xp.where(
+        usable,
+        xp.log(safe_magnitude) + log_mean[None, :],
+        negative_infinity,
+    )
+    return _power_log_sum_exp(2.0 * log_deviation, xp) - xp.log(counts)
+
+
+def _power_yeo_johnson_transform(X, lambdas, xp):
+    """Apply the Yeo-Johnson transform to every column, batched.
+
+    `lambdas` broadcasts over the columns of `X`. The piecewise formula and its
+    stable form (`log1p`/`expm1`) follow scipy's `_yeojohnson_transform`, so
+    the dispatch path matches the numpy one.
+    """
+    lambdas = xp.astype(lambdas, X.dtype)
+    eps = float(xp.finfo(X.dtype).eps)
+    non_negative = X >= 0
+    zeros = xp.zeros_like(X)
+    # Each branch is evaluated on the values it is defined for, so that the
+    # other sign does not produce a spurious NaN or a warning.
+    positive_part = xp.where(non_negative, X, zeros)
+    negative_part = xp.where(non_negative, zeros, X)
+
+    zero_lambda = xp.abs(lambdas) < eps
+    safe_lambda = xp.where(zero_lambda, xp.ones_like(lambdas), lambdas)
+    positive = xp.where(
+        zero_lambda[None, :],
+        xp.log1p(positive_part),
+        xp.expm1(safe_lambda[None, :] * xp.log1p(positive_part)) / safe_lambda[None, :],
+    )
+
+    two_lambda = xp.abs(lambdas - 2.0) < eps
+    safe_complement = xp.where(two_lambda, xp.ones_like(lambdas), 2.0 - lambdas)
+    negative = xp.where(
+        two_lambda[None, :],
+        -xp.log1p(-negative_part),
+        -xp.expm1(safe_complement[None, :] * xp.log1p(-negative_part))
+        / safe_complement[None, :],
+    )
+    return xp.where(non_negative, positive, negative)
+
+
+def _power_box_cox_transform(X, lambdas, xp):
+    """Apply the Box-Cox transform to every column, batched."""
+    lambdas = xp.astype(lambdas, X.dtype)
+    zero_lambda = lambdas == 0.0
+    safe_lambda = xp.where(zero_lambda, xp.ones_like(lambdas), lambdas)
+    log_x = xp.log(X)
+    return xp.where(
+        zero_lambda[None, :],
+        log_x,
+        xp.expm1(safe_lambda[None, :] * log_x) / safe_lambda[None, :],
+    )
+
+
+def _power_yeo_johnson_inverse_transform(Y, lambdas, xp):
+    """Invert the Yeo-Johnson transform, `Y` being already standardized.
+
+    The piecewise branches and the thresholds on lambda are those of
+    `_power_yeo_johnson_transform`. Each branch goes through `log1p`/`expm1`,
+    which keeps the result when the fitted lambda is close to zero: the direct
+    power form raises its base to a huge exponent and loses every digit in
+    float32.
+    """
+    eps = float(xp.finfo(Y.dtype).eps)
+    lambdas = xp.astype(lambdas, Y.dtype)
+    non_negative = Y >= 0
+    zeros = xp.zeros_like(Y)
+    positive_part = xp.where(non_negative, Y, zeros)
+    negative_part = xp.where(non_negative, zeros, Y)
+
+    zero_lambda = xp.abs(lambdas) < eps
+    safe_lambda = xp.where(zero_lambda, xp.ones_like(lambdas), lambdas)
+    positive = xp.where(
+        zero_lambda[None, :],
+        xp.expm1(positive_part),
+        xp.expm1(xp.log1p(safe_lambda[None, :] * positive_part) / safe_lambda[None, :]),
+    )
+
+    two_lambda = xp.abs(lambdas - 2.0) < eps
+    safe_complement = xp.where(two_lambda, xp.ones_like(lambdas), 2.0 - lambdas)
+    negative = xp.where(
+        two_lambda[None, :],
+        -xp.expm1(-negative_part),
+        -xp.expm1(
+            xp.log1p(-safe_complement[None, :] * negative_part)
+            / safe_complement[None, :]
+        ),
+    )
+    return xp.where(non_negative, positive, negative)
+
+
+def _power_box_cox_inverse_transform(Y, lambdas, xp):
+    """Invert the Box-Cox transform, `Y` being already standardized.
+
+    The closed form is evaluated as `exp(log1p(lambda * y) / lambda)`, which
+    stays accurate when the fitted lambda is close to zero in float32.
+    """
+    lambdas = xp.astype(lambdas, Y.dtype)
+    zero_lambda = lambdas == 0.0
+    safe_lambda = xp.where(zero_lambda, xp.ones_like(lambdas), lambdas)
+    return xp.where(
+        zero_lambda[None, :],
+        xp.exp(Y),
+        xp.exp(xp.log1p(safe_lambda[None, :] * Y) / safe_lambda[None, :]),
+    )
+
+
+def _power_yeo_johnson_log_likelihood(X, lambdas, mask, xp):
+    """Per-column Yeo-Johnson log-likelihood at `lambdas`.
+
+    A port of scipy's `_yeo_johnson_llf`, batched over features, with `mask`
+    marking the missing values instead of scipy's `nan_policy`: the likelihood
+    is evaluated on the finite entries of each column only.
+    """
+    dtype = X.dtype
+    counts = xp.sum(xp.astype(~mask, dtype), axis=0)
+    zeros = xp.zeros_like(X)
+    filled = xp.where(mask, zeros, X)
+    magnitude = xp.abs(filled)
+
+    # The all-positive and all-negative branches below avoid the mixed case's
+    # overflow and precision loss, as scipy's special cases do.
+    all_non_negative = xp.all(mask | (X >= 0), axis=0)
+    all_negative = xp.all(mask | (X < 0), axis=0)
+
+    eps = float(xp.finfo(dtype).eps)
+    log1p_magnitude = xp.log1p(magnitude)
+    zero_lambda = xp.abs(lambdas) < eps
+    log_var_positive = xp.where(
+        zero_lambda,
+        _power_log_of_positive(
+            _power_masked_variance(log1p_magnitude, mask, counts, xp), xp
+        ),
+        _power_log_variance(lambdas * log1p_magnitude, mask, counts, xp)
+        - 2.0 * _power_log_of_positive(xp.abs(lambdas), xp),
+    )
+
+    complement = 2.0 - lambdas
+    two_lambda = xp.abs(complement) < eps
+    log_var_negative = xp.where(
+        two_lambda,
+        _power_log_of_positive(
+            _power_masked_variance(log1p_magnitude, mask, counts, xp), xp
+        ),
+        _power_log_variance(complement * log1p_magnitude, mask, counts, xp)
+        - 2.0 * _power_log_of_positive(xp.abs(complement), xp),
+    )
+
+    transformed = _power_yeo_johnson_transform(filled, lambdas, xp)
+    log_var_mixed = _power_log_of_positive(
+        _power_masked_variance(transformed, mask, counts, xp),
+        xp,
+        threshold=float(xp.finfo(dtype).smallest_normal),
+    )
+
+    log_variance = xp.where(
+        all_non_negative,
+        log_var_positive,
+        xp.where(all_negative, log_var_negative, log_var_mixed),
+    )
+    signed_log1p = xp.where(mask, zeros, xp.sign(filled) * log1p_magnitude)
+    return (lambdas - 1.0) * xp.sum(signed_log1p, axis=0) - counts / 2.0 * log_variance
+
+
+def _power_box_cox_log_likelihood(X, lambdas, mask, xp):
+    """Per-column Box-Cox log-likelihood at `lambdas`.
+
+    A port of scipy's `_boxcox_llf`, batched over features.
+    """
+    dtype = X.dtype
+    counts = xp.sum(xp.astype(~mask, dtype), axis=0)
+    zeros = xp.zeros_like(X)
+    log_x = xp.log(xp.where(mask, xp.ones_like(X), X))
+
+    zero_lambda = lambdas == 0.0
+    log_variance = xp.where(
+        zero_lambda,
+        _power_log_of_positive(_power_masked_variance(log_x, mask, counts, xp), xp),
+        _power_log_variance(lambdas * log_x, mask, counts, xp)
+        - 2.0 * _power_log_of_positive(xp.abs(lambdas), xp),
+    )
+    return (lambdas - 1.0) * xp.sum(log_x, axis=0) - counts / 2.0 * log_variance
+
+
+def _power_batched_bounded_minimize(objective, lower, upper, xp):
+    """Minimize `objective` per column inside a bracket, batched.
+
+    A port of scipy's `optimize.fminbound` (`_minimize_scalar_bounded`):
+    golden-section search with parabolic interpolation, run for every column
+    at once with a per-column convergence mask. `objective` maps an array of
+    lambda candidates, one per column, to the values to minimize. Columns
+    converge independently, so a column whose search is over stops moving while
+    the others finish; the shared loop is bounded by `_MAX_SEARCH_ITERATIONS`.
+    """
+    golden_mean = 0.5 * (3.0 - math.sqrt(5.0))
+    a, b = lower, upper
+    fulc = a + golden_mean * (b - a)
+    nfc = xf = fulc
+    rat = e = xp.zeros_like(a)
+    fx = objective(xf)
+    ffulc = fnfc = fx
+    xm = 0.5 * (a + b)
+    xatol = _BRENT_XTOL
+    tol1 = _SQRT_EPS * xp.abs(xf) + xatol / 3.0
+    tol2 = 2.0 * tol1
+    active = xp.ones_like(xf, dtype=xp.bool)
+
+    for _ in range(_MAX_SEARCH_ITERATIONS):
+        active = active & (xp.abs(xf - xm) > (tol2 - 0.5 * (b - a)))
+        if not xp.any(active):
+            break
+
+        # Parabolic step, attempted where the previous step was large enough.
+        attempt = xp.abs(e) > tol1
+        r = (xf - nfc) * (fx - ffulc)
+        q = (xf - fulc) * (fx - fnfc)
+        p = (xf - fulc) * q - (xf - nfc) * r
+        q = 2.0 * (q - r)
+        p = xp.where(q > 0.0, -p, p)
+        q = xp.abs(q)
+        parabolic = p / xp.where(q > 0.0, q, xp.ones_like(q))
+        proposed = xf + parabolic
+        # A step smaller than the bracket tolerance is replaced by one of the
+        # size `fminbound` prescribes, in the direction of the bracket's middle.
+        too_close = ((proposed - a) < tol2) | ((b - proposed) < tol2)
+        direction = xp.where(xm == xf, xp.ones_like(xf), xp.sign(xm - xf))
+        parabolic = xp.where(too_close, tol1 * direction, parabolic)
+        acceptable = (
+            attempt
+            & (xp.abs(p) < xp.abs(0.5 * q * e))
+            & (p > q * (a - xf))
+            & (p < q * (b - xf))
+        )
+        golden_step = xp.where(xf >= xm, a - xf, b - xf)
+        rat = xp.where(acceptable, parabolic, golden_mean * golden_step)
+        e = xp.where(acceptable, e, golden_step)
+
+        step_direction = xp.where(rat == 0.0, xp.ones_like(rat), xp.sign(rat))
+        candidate = xf + step_direction * xp.maximum(xp.abs(rat), tol1)
+        # A converged column keeps its incumbent point rather than evaluating
+        # the objective somewhere outside its bracket.
+        candidate = xp.where(active, candidate, xf)
+        fu = objective(candidate)
+
+        # The branch scipy's loop takes when the candidate improves the
+        # incumbent, and the one it takes otherwise, computed side by side.
+        better = fu <= fx
+        a_improved = xp.where(candidate >= xf, xf, a)
+        b_improved = xp.where(candidate < xf, xf, b)
+        a_kept = xp.where(candidate < xf, candidate, a)
+        b_kept = xp.where(candidate >= xf, candidate, b)
+        improves_nfc = (fu <= fnfc) | (nfc == xf)
+        improves_fulc = ~improves_nfc & ((fu <= ffulc) | (fulc == xf) | (fulc == nfc))
+
+        a = xp.where(active, xp.where(better, a_improved, a_kept), a)
+        b = xp.where(active, xp.where(better, b_improved, b_kept), b)
+        fulc_next = xp.where(
+            better,
+            nfc,
+            xp.where(improves_nfc, nfc, xp.where(improves_fulc, candidate, fulc)),
+        )
+        ffulc_next = xp.where(
+            better,
+            fnfc,
+            xp.where(improves_nfc, fnfc, xp.where(improves_fulc, fu, ffulc)),
+        )
+        nfc_next = xp.where(better, xf, xp.where(improves_nfc, candidate, nfc))
+        fnfc_next = xp.where(better, fx, xp.where(improves_nfc, fu, fnfc))
+
+        fulc = xp.where(active, fulc_next, fulc)
+        ffulc = xp.where(active, ffulc_next, ffulc)
+        nfc = xp.where(active, nfc_next, nfc)
+        fnfc = xp.where(active, fnfc_next, fnfc)
+        xf = xp.where(active, xp.where(better, candidate, xf), xf)
+        fx = xp.where(active, xp.where(better, fu, fx), fx)
+
+        xm = 0.5 * (a + b)
+        tol1 = _SQRT_EPS * xp.abs(xf) + xatol / 3.0
+        tol2 = 2.0 * tol1
+
+    return xf
+
+
+def _power_lambda_bracket(X, mask, method, xp):
+    """Return the per-column bracket the likelihood search stays inside.
+
+    The bounds come from the float exponent range: the largest lambda the
+    dtype can transform without overflowing or underflowing, given the largest
+    magnitude observed. That is the derivation scipy's `yeojohnson_normmax`
+    uses, with the mirroring around 2 for data that is all or partly negative;
+    for Box-Cox the same argument applies to `log(x)`, whose transform is
+    `x ** lambda`.
+    """
+    dtype = X.dtype
+    zeros = xp.zeros_like(X)
+    finfo = xp.finfo(dtype)
+    log_eps = math.log(finfo.eps)
+    # Half of the dtype's exponent range, so that the variance of the
+    # transformed data fits as well as the data itself.
+    log_tiny_float = (math.log(finfo.smallest_normal) - log_eps) / 2.0
+    log_max_float = (math.log(finfo.max) + log_eps) / 2.0
+
+    if method == "yeo-johnson":
+        reach = xp.log1p(20.0 * xp.max(xp.where(mask, zeros, xp.abs(X)), axis=0))
+        all_negative = xp.all(mask | (X < 0), axis=0)
+        any_negative = xp.any(~mask & (X < 0), axis=0)
+    else:
+        log_magnitude = xp.abs(xp.log(xp.where(mask, xp.ones_like(X), X)))
+        reach = xp.max(xp.where(mask, zeros, log_magnitude), axis=0)
+        all_negative = any_negative = None
+
+    # A column whose reach is zero is constant and is handled before the
+    # search; a unit reach keeps its bracket finite, where the true derivation
+    # would divide by zero.
+    reach = xp.where(reach > 0.0, reach, xp.ones_like(reach))
+    lower = log_tiny_float / reach
+    upper = log_max_float / reach
+
+    if method == "yeo-johnson":
+        mirrored_lower = 2.0 - upper
+        mirrored_upper = 2.0 - lower
+        lower = xp.where(
+            all_negative,
+            mirrored_lower,
+            xp.where(any_negative, xp.maximum(mirrored_lower, lower), lower),
+        )
+        upper = xp.where(
+            all_negative,
+            mirrored_upper,
+            xp.where(any_negative, xp.minimum(mirrored_upper, upper), upper),
+        )
+    return lower, upper
+
+
+def _power_estimate_lambdas(X, method, xp, device):
+    """Estimate one lambda per column, batched, on the input's namespace.
+
+    This is the dispatch replacement for scipy's `yeojohnson`/`boxcox`, whose
+    maximum likelihood search is numpy-only. The likelihood itself is a port of
+    scipy's, and the search is a batched bounded minimization of its negative,
+    with the bracket of `_power_lambda_bracket`.
+
+    The search runs in the widest floating dtype the device offers, even for a
+    float32 input: the likelihood of a column is flat enough near its optimum
+    that float32 rounding moves the estimate by about 1e-3, against 1e-8 in
+    float64. The lambdas are cast back to the input dtype below.
+    """
+    dtype = X.dtype
+    mask = xp.isnan(X)
+    counts = xp.sum(xp.astype(~mask, dtype), axis=0)
+    if xp.any(counts == 0):
+        raise ValueError("Column must not be all nan.")
+
+    wide_dtype = _max_precision_float_dtype(xp=xp, device=device)
+    X = xp.astype(X, wide_dtype)
+    zeros = xp.zeros_like(X)
+    if method == "box-cox":
+        # scipy refuses to fit a constant column, and the numpy path inherits
+        # that refusal: the check is kept so both paths raise alike.
+        variance = _power_masked_variance(xp.where(mask, zeros, X), mask, counts, xp)
+        if xp.any(variance == 0.0):
+            raise ValueError("Data must not be constant.")
+
+    def objective(lambdas):
+        if method == "box-cox":
+            values = _power_box_cox_log_likelihood(X, lambdas, mask, xp)
+        else:
+            values = _power_yeo_johnson_log_likelihood(X, lambdas, mask, xp)
+        # An infinite likelihood comes from a vanishing variance in the
+        # transformed space; scipy rejects those candidates the same way.
+        values = xp.where(
+            xp.isinf(values),
+            _power_constant_like(values, -float("inf")),
+            values,
+        )
+        return -values
+
+    lower, upper = _power_lambda_bracket(X, mask, method, xp)
+    lambdas = _power_batched_bounded_minimize(objective, lower, upper, xp)
+
+    if method == "yeo-johnson":
+        # For yeo-johnson a constant feature keeps the identity transform,
+        # which is lambda 1, as on the numpy path.
+        n_samples = X.shape[0]
+        constant = _is_constant_feature(
+            xp.var(X, axis=0), xp.mean(X, axis=0), n_samples
+        )
+        lambdas = xp.where(constant, xp.ones_like(lambdas), lambdas)
+    return xp.astype(lambdas, dtype)
+
+
 class PowerTransformer(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
     """Apply a power transform featurewise to make data more Gaussian-like.
 
@@ -3349,6 +3817,30 @@ class PowerTransformer(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
     -----
     NaNs are treated as missing values: disregarded in ``fit``, and maintained
     in ``transform``.
+
+    Array API compatible inputs are accepted: fitting and both transforms run in
+    the namespace and on the device of the input, and the output keeps the
+    input's floating dtype, ``float64`` or ``float32``. Both ``method`` values
+    are available, and so is ``inverse_transform``. The fitted ``lambdas_``
+    lives in the namespace of the data passed to ``fit``. The maximum
+    likelihood estimate of lambda is computed by a batched search over the
+    features, which runs once, in ``fit``; at 2000 samples and 200 features it
+    takes about as long as scipy's per-feature search on the numpy path. A
+    feature that holds no finite value raises ``ValueError``.
+
+    A feature whose spread falls inside the error bound of the two-pass variance
+    computation, ``n_samples * eps * var + (n_samples * eps * |mean|) ** 2``,
+    keeps lambda 1 under ``yeo-johnson``, the identity transform. The second
+    term grows with the square of the mean, so a column far from zero whose
+    values differ only in their last few bits falls inside that bound. Under
+    ``box-cox`` a feature whose values are all equal raises ``ValueError`` with
+    the message "Data must not be constant.", and a feature that differs between
+    rows is fitted by the batched search like any other; its likelihood is flat
+    in lambda, and the numpy path passes it to scipy, whose optimizer can fail
+    to bracket it and raise ``scipy.optimize.BracketError``. A feature whose
+    spread is small relative to its mean and still measurable keeps its maximum
+    likelihood estimate, which on that flat likelihood can be a large value of
+    either sign that maps the feature to a near-constant.
 
     References
     ----------
@@ -3433,38 +3925,57 @@ class PowerTransformer(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
 
     def _fit(self, X, y=None, force_transform=False):
         X = self._check_input(X, in_fit=True, check_positive=True)
+        xp, _, device = get_namespace_and_device(X)
 
         if not self.copy and not force_transform:  # if call from fit()
-            X = X.copy()  # force copy so that fit does not change X inplace
+            # Copy so that fit leaves the caller's array untouched. numpy
+            # exposes `copy`; the array API spells the same request as `astype`.
+            if _is_numpy_namespace(xp):
+                X = X.copy()
+            else:
+                X = xp.astype(X, X.dtype, copy=True)
 
-        n_samples = X.shape[0]
-        mean = np.mean(X, axis=0, dtype=np.float64)
-        var = np.var(X, axis=0, dtype=np.float64)
+        if not _is_numpy_namespace(xp):
+            # Each stage below computes a new array from its input. The lambdas
+            # come from the batched port of scipy's likelihood search.
+            self.lambdas_ = _power_estimate_lambdas(X, self.method, xp, device)
+            if self.standardize or force_transform:
+                transform_function = {
+                    "box-cox": _power_box_cox_transform,
+                    "yeo-johnson": _power_yeo_johnson_transform,
+                }[self.method]
+                X = transform_function(X, self.lambdas_, xp)
+        else:
+            n_samples = X.shape[0]
+            mean = np.mean(X, axis=0, dtype=np.float64)
+            var = np.var(X, axis=0, dtype=np.float64)
 
-        optim_function = {
-            "box-cox": self._box_cox_optimize,
-            "yeo-johnson": self._yeo_johnson_optimize,
-        }[self.method]
+            optim_function = {
+                "box-cox": self._box_cox_optimize,
+                "yeo-johnson": self._yeo_johnson_optimize,
+            }[self.method]
 
-        transform_function = {
-            "box-cox": boxcox,
-            "yeo-johnson": stats.yeojohnson,
-        }[self.method]
+            transform_function = {
+                "box-cox": boxcox,
+                "yeo-johnson": stats.yeojohnson,
+            }[self.method]
 
-        with np.errstate(invalid="ignore"):  # hide NaN warnings
-            self.lambdas_ = np.empty(X.shape[1], dtype=X.dtype)
-            for i, col in enumerate(X.T):
-                # For yeo-johnson, leave constant features unchanged
-                # lambda=1 corresponds to the identity transformation
-                is_constant_feature = _is_constant_feature(var[i], mean[i], n_samples)
-                if self.method == "yeo-johnson" and is_constant_feature:
-                    self.lambdas_[i] = 1.0
-                    continue
+            with np.errstate(invalid="ignore"):  # hide NaN warnings
+                self.lambdas_ = np.empty(X.shape[1], dtype=X.dtype)
+                for i, col in enumerate(X.T):
+                    # For yeo-johnson, leave constant features unchanged
+                    # lambda=1 corresponds to the identity transformation
+                    is_constant_feature = _is_constant_feature(
+                        var[i], mean[i], n_samples
+                    )
+                    if self.method == "yeo-johnson" and is_constant_feature:
+                        self.lambdas_[i] = 1.0
+                        continue
 
-                self.lambdas_[i] = optim_function(col)
+                    self.lambdas_[i] = optim_function(col)
 
-                if self.standardize or force_transform:
-                    X[:, i] = transform_function(X[:, i], self.lambdas_[i])
+                    if self.standardize or force_transform:
+                        X[:, i] = transform_function(X[:, i], self.lambdas_[i])
 
         if self.standardize:
             self._scaler = StandardScaler(copy=False).set_output(transform="default")
@@ -3489,15 +4000,24 @@ class PowerTransformer(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
             The transformed data.
         """
         check_is_fitted(self)
+        check_same_namespace(X, self, attribute="lambdas_", method="transform")
         X = self._check_input(X, in_fit=False, check_positive=True, check_shape=True)
 
-        transform_function = {
-            "box-cox": boxcox,
-            "yeo-johnson": stats.yeojohnson,
-        }[self.method]
-        for i, lmbda in enumerate(self.lambdas_):
-            with np.errstate(invalid="ignore"):  # hide NaN warnings
-                X[:, i] = transform_function(X[:, i], lmbda)
+        xp, _, _ = get_namespace_and_device(X)
+        if not _is_numpy_namespace(xp):
+            transform_function = {
+                "box-cox": _power_box_cox_transform,
+                "yeo-johnson": _power_yeo_johnson_transform,
+            }[self.method]
+            X = transform_function(X, self.lambdas_, xp)
+        else:
+            transform_function = {
+                "box-cox": boxcox,
+                "yeo-johnson": stats.yeojohnson,
+            }[self.method]
+            for i, lmbda in enumerate(self.lambdas_):
+                with np.errstate(invalid="ignore"):  # hide NaN warnings
+                    X[:, i] = transform_function(X[:, i], lmbda)
 
         if self.standardize:
             X = self._scaler.transform(X)
@@ -3536,10 +4056,12 @@ class PowerTransformer(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
             The original data.
         """
         check_is_fitted(self)
+        check_same_namespace(X, self, attribute="lambdas_", method="inverse_transform")
+        xp, _, device = get_namespace_and_device(X)
         X = check_array(
             X,
             copy=self.copy,
-            dtype=FLOAT_DTYPES,
+            dtype=supported_float_dtypes(xp, device),
             force_writeable=True,
             ensure_all_finite="allow-nan",
         )
@@ -3552,6 +4074,31 @@ class PowerTransformer(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
 
         if self.standardize:
             X = self._scaler.inverse_transform(X)
+
+        if not _is_numpy_namespace(xp):
+            inverse_function = {
+                "box-cox": _power_box_cox_inverse_transform,
+                "yeo-johnson": _power_yeo_johnson_inverse_transform,
+            }[self.method]
+            is_nan = xp.isnan(X)
+            X = inverse_function(X, self.lambdas_, xp)
+            # The numpy path learns that a power was invalid from the floating
+            # point warning numpy raises. The array API offers no such channel,
+            # so the same condition is read off the NaN entries the inverse
+            # introduces, and reported with the same message.
+            introduced = np.asarray(
+                move_to(xp.any(xp.isnan(X) & ~is_nan, axis=0), xp=np, device="cpu")
+            )
+            for i in np.nonzero(introduced)[0]:
+                warnings.warn(
+                    f"Some values in column {i} of the inverse-transformed data "
+                    f"are NaN. This may be caused by numerical issues in the "
+                    f"transformation process, e.g. extremely skewed data. "
+                    f"Consider inspecting the input data or preprocessing it "
+                    f"before applying the transformation.",
+                    UserWarning,
+                )
+            return X
 
         inv_fun = {
             "box-cox": inv_boxcox,
@@ -3642,30 +4189,45 @@ class PowerTransformer(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
         check_shape : bool, default=False
             If True, check that n_features matches the length of self.lambdas_
         """
+        xp, _, device = get_namespace_and_device(X)
         X = validate_data(
             self,
             X,
             ensure_2d=True,
-            dtype=FLOAT_DTYPES,
+            dtype=supported_float_dtypes(xp, device),
             force_writeable=True,
             copy=self.copy,
             ensure_all_finite="allow-nan",
             reset=in_fit,
         )
 
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", r"All-NaN (slice|axis) encountered")
-            if check_positive and self.method == "box-cox" and np.nanmin(X) <= 0:
+        if check_positive and self.method == "box-cox":
+            if _is_numpy_namespace(xp):
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore", r"All-NaN (slice|axis) encountered"
+                    )
+                    too_small = np.nanmin(X) <= 0
+            else:
+                # `np.nanmin` skips the missing values and returns NaN, hence
+                # no error, when a column is all NaN: masking the missing
+                # values reproduces that, an all-NaN column being left with an
+                # infinite minimum.
+                missing_as_infinite = xp.where(
+                    xp.isnan(X), _power_constant_like(X, float("inf")), X
+                )
+                too_small = xp.min(missing_as_infinite) <= 0
+            if too_small:
                 raise ValueError(
                     "The Box-Cox transformation can only be "
                     "applied to strictly positive data"
                 )
 
-        if check_shape and not X.shape[1] == len(self.lambdas_):
+        if check_shape and not X.shape[1] == self.lambdas_.shape[0]:
             raise ValueError(
                 "Input data has a different number of features "
                 "than fitting data. Should have {n}, data has {m}".format(
-                    n=len(self.lambdas_), m=X.shape[1]
+                    n=self.lambdas_.shape[0], m=X.shape[1]
                 )
             )
 
@@ -3674,6 +4236,8 @@ class PowerTransformer(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
         tags.input_tags.allow_nan = True
+        tags.transformer_tags.preserves_dtype = ["float64", "float32"]
+        tags.array_api_support = True
         return tags
 
 
@@ -3741,8 +4305,12 @@ def power_transform(X, method="yeo-johnson", *, standardize=True, copy=True):
     NaNs are treated as missing values: disregarded in ``fit``, and maintained
     in ``transform``.
 
+    Array API compatible inputs are accepted and the output keeps the input's
+    namespace, device and floating dtype, ``float64`` or ``float32``.
+
     For a comparison of the different scalers, transformers, and normalizers,
     see: :ref:`sphx_glr_auto_examples_preprocessing_plot_all_scaling.py`.
+
 
     References
     ----------
